@@ -68,4 +68,17 @@ The source episodes must contain `action`, `observations/qpos`, `observations/qv
 - `--cmin` and `--cmax` are required and must satisfy `1 <= cmin <= cmax`. See the [paper parameter reference](configs/paper_tasks.json) for example bounds. These examples do not establish the exact settings of any historical training run.
 - Checkpoints are written to `act/` inside the run directory by default. Use `--epochs`, `--chunk-size`, `--batch-size`, and `--seed` to configure training. Neither command overwrites a nonempty output directory.
 - Add `--dry-run` to the training command to check paths and print the command without launching training.
-- Run `python -m unittest discover -s tests -v` to check both conversion modes and the training handoff with synthetic HDF5 inputs. These tests do not run GPU training or reproduce the paper results.
+- Run `python -m unittest discover -s tests -v` to check both backends, consensus modes, and the training handoff with synthetic HDF5 inputs. These tests do not run GPU training or reproduce the paper results.
+
+## Compare paper and legacy consensus
+
+Both generators default to `--consensus-mode paper`: at each aligned phase bin, compute the median across demonstrations and measure the median absolute deviation (MAD) from that same median, as in Eq. (5). There is no extra smoothing of the median across bins in this mode. `--consensus-mode legacy` preserves the previous behavior: smooth the median across bins before using it as the consensus and as the center for the deviation calculation. Both modes retain the existing preprocessing and downstream speed controls.
+
+For an A/B comparison, use the same source and speed bounds and generate into two separate directories. For example:
+
+```bash
+python -m adatempo simulation generate --source /path/to/episodes --output runs/paper --cmin 1.9 --cmax 3.8 --consensus-mode paper
+python -m adatempo simulation generate --source /path/to/episodes --output runs/legacy --cmin 1.9 --cmax 3.8 --consensus-mode legacy
+```
+
+Use `real-world` in place of `simulation` for robot demonstrations. The chosen mode is recorded in `run.json` and in the backend manifest. To train the two runs, pass each directory separately to the corresponding `train --run` command with the same training settings.

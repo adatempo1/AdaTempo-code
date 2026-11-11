@@ -46,6 +46,7 @@ def generate(args, parser):
     flags = [
         "--source-dir", source, "--labels-dir", output / "labels", "--episodes", count,
         "--c-base", args.cmin, "--c-free", args.cmax,
+        "--consensus-mode", args.consensus_mode,
         "--phase-bins", CONFIG["phase_bins"], "--reference-points", CONFIG["reference_points"],
     ]
     if args.group == "real-world":
@@ -60,6 +61,7 @@ def generate(args, parser):
     metadata = {
         "format": 1, "method": "AdaTempo", "group": args.group,
         "source": str(source), "episodes": count, "cmin": args.cmin, "cmax": args.cmax,
+        "consensus_mode": args.consensus_mode,
         "labels": "labels", "accelerated_hdf5": "dataset" if args.group == "simulation" else None,
     }
     pending = output / "run.json.pending"
@@ -135,6 +137,8 @@ def main(argv=None):
         gen.add_argument("--output", type=Path, required=True)
         gen.add_argument("--cmin", "--c-min", type=float, required=True)
         gen.add_argument("--cmax", "--c-max", type=float, required=True)
+        gen.add_argument("--consensus-mode", choices=("paper", "legacy"), default="paper",
+                         help="Use the paper's per-phase median (default) or the legacy smoothed median")
         gen.add_argument("--episodes", type=int)
         if group == "real-world":
             gen.add_argument("--active-arm", choices=("both", "left", "right"), default="both")

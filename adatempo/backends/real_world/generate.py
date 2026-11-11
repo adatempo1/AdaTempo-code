@@ -135,6 +135,7 @@ def parse_args():
     parser.add_argument("--reference-points", type=int, default=160)
     parser.add_argument("--smooth-sigma", type=float, default=1.25)
     parser.add_argument("--tempo-smooth-bins", type=float, default=3.0)
+    parser.add_argument("--consensus-mode", choices=("paper", "legacy"), default="paper")
     parser.add_argument("--gripper-weight", type=float, default=1.20)
     parser.add_argument("--active-arm", choices=("both", "left", "right"), default="both",
                         help="Joint subset used for DTW features; labels still target all 14 joints")
@@ -214,8 +215,9 @@ def main() -> None:
         print(f"DTW_ALIGNED episode={item['episode']} cost={cost:.6f}", flush=True)
 
     profiles_array = np.stack(profiles)
-    consensus = gaussian_filter1d(np.median(profiles_array, axis=0),
-                                  sigma=args.tempo_smooth_bins, mode="nearest")
+    consensus = np.median(profiles_array, axis=0)
+    if args.consensus_mode == "legacy":
+        consensus = gaussian_filter1d(consensus, sigma=args.tempo_smooth_bins, mode="nearest")
     robust_mad = np.median(np.abs(profiles_array - consensus[None]), axis=0)
     confidence_bins = 1.0 / (1.0 + (robust_mad / args.confidence_mad_scale) ** 2)
     boundary = ((bin_centers < args.boundary_phase) |

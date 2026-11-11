@@ -190,7 +190,9 @@ def build_dtw_labels(source_dir: Path, args) -> tuple[list[dict], dict]:
         costs.append(cost)
         print(f"DTW_ALIGNED episode={item['episode']} cost={cost:.6f}", flush=True)
     profiles_array = np.stack(profiles)
-    consensus = gaussian_filter1d(np.median(profiles_array, axis=0), sigma=args.tempo_smooth_bins, mode="nearest")
+    consensus = np.median(profiles_array, axis=0)
+    if args.consensus_mode == "legacy":
+        consensus = gaussian_filter1d(consensus, sigma=args.tempo_smooth_bins, mode="nearest")
     robust_mad = np.median(np.abs(profiles_array - consensus[None, :]), axis=0)
     confidence_bins = 1.0 / (1.0 + (robust_mad / args.confidence_mad_scale) ** 2)
     boundary = (bin_centers < args.boundary_phase) | (bin_centers > 1.0 - args.boundary_phase)
@@ -250,6 +252,7 @@ def main() -> None:
     parser.add_argument("--reference-points", type=int, default=160)
     parser.add_argument("--smooth-sigma", type=float, default=1.25)
     parser.add_argument("--tempo-smooth-bins", type=float, default=3.0)
+    parser.add_argument("--consensus-mode", choices=("paper", "legacy"), default="paper")
     parser.add_argument("--gripper-weight", type=float, default=1.20)
     parser.add_argument("--confidence-mad-scale", type=float, default=0.15)
     parser.add_argument("--boundary-phase", type=float, default=0.035)
@@ -264,6 +267,17 @@ def main() -> None:
     output_dir = Path(args.output_dir).expanduser().resolve()
     labels_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
+    mode_file = output_dir / ".consensus-mode"
+    if args.resume:
+        previous_mode = args.consensus_mode
+        if mode_file.exists():
+            previous_mode = mode_file.read_text().strip()
+        elif any(labels_dir.glob("episode_*.npz")) or any(output_dir.glob("episode_*.hdf5")):
+            previous_mode = "legacy"  # Outputs created before modes were introduced.
+        if previous_mode != args.consensus_mode:
+            parser.error(f"cannot resume {previous_mode} outputs with {args.consensus_mode} consensus; "
+                         "choose the matching mode or use new output directories")
+    mode_file.write_text(args.consensus_mode + "\n")
     dtw_episodes, dtw_meta = build_dtw_labels(source_dir, args)
     print(f"Robomimic-style DTW labeler episodes={args.episodes}", flush=True)
 
@@ -387,7 +401,7 @@ def main() -> None:
         "max_length": max_len,
         "parameters": {k: getattr(args, k) for k in (
             "c_base", "c_free", "gamma", "phase_bins", "reference_points",
-            "smooth_sigma", "tempo_smooth_bins", "gripper_weight",
+            "smooth_sigma", "tempo_smooth_bins", "gripper_weight", "consensus_mode",
             "confidence_mad_scale", "boundary_phase", "lookahead",
             "softmin_temperature", "slew_up", "slew_down")},
         "episode_records": [{"episode": int(r["episode"]), "source_length": int(r["source_length"]), "generated_length": int(r["generated_length"])} for r in records],
