@@ -1,0 +1,4 @@
+# Offline labeling only. These are smoke-tested bounds, NOT a locked GPU environment.
+numpy>=1.24,<3
+scipy>=1.10,<2
+h5py>=3.8,<4

@@ -1,0 +1,15 @@
+cff-version: 1.2.0
+message: "If you use AdaTempo, please cite the paper. This package is an audited release candidate."
+title: "AdaTempo: Learning Shared Relative Tempo from Demonstrations for Faster Robot Manipulation"
+type: software
+version: 0.1.0rc1
+authors:
+  - family-names: Cao
+    given-names: Jiale
+  - family-names: Niu
+    given-names: Yike
+  - family-names: Xue
+    given-names: Zhengrong
+  - family-names: Xu
+    given-names: Huazhe
+url: "https://arxiv.org/abs/2610.02706"

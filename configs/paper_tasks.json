@@ -1,0 +1,30 @@
+{
+  "status": "Paper Table I reference, not proof these exact settings produced every archived checkpoint",
+  "paper": "arXiv:2610.02706v1",
+  "phase_bins": 160,
+  "reference_points": 160,
+  "smooth_sigma": 1.25,
+  "tempo_smooth_bins": 3.0,
+  "progress_cost_total": 0.17,
+  "confidence_mad_scale": 0.15,
+  "lookahead": 10,
+  "softmin_temperature": 0.10,
+  "slew_up": 0.06,
+  "slew_down": 0.15,
+  "boundary_phase": 0.035,
+  "gripper_weight": 1.2,
+  "groups": {
+    "real-world": ["picking_cube", "sorting", "pouring", "folding", "stacking_cups", "conveyor_fast"],
+    "aloha": ["transfer_cube", "insertion"]
+  },
+  "bounds": {
+    "transfer_cube": [1.85, 3.80],
+    "insertion": [1.90, 4.00],
+    "picking_cube": [1.90, 3.80],
+    "sorting": [1.80, 4.20],
+    "pouring": [1.60, 3.80],
+    "folding": [2.20, 3.90],
+    "stacking_cups": [2.40, 4.80],
+    "conveyor_fast": [2.00, 4.00]
+  }
+}
