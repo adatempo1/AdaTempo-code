@@ -1,37 +1,32 @@
 # AdaTempo + ACT
 
-只包含 AdaTempo 的**离线数据加速**和**加速数据上的 ACT 训练**。
-不含 DemoSpeedup、原速 ACT 基线实验、Diffusion Policy 或实机部署。
-同一数据格式的所有任务共用入口，不需要传任务名。真机与 ALOHA 仿真
-只因输入格式和 ACT 接口不同而分别使用 `real-world`、`simulation`。
+Convert demonstrations with AdaTempo, then train an Action Chunking Transformer (ACT) on the accelerated data. No task name or task registration is required. Use `real-world` for robot demonstrations and `simulation` for ALOHA simulation episodes. The two modes use different data formats and ACT training interfaces.
 
-## 一次性准备
+This repository does not include baseline experiments, DemoSpeedup, Diffusion Policy, or robot deployment.
 
-在解压后的目录内运行（Python 3.10+）：
+## Setup
+
+From the repository root, install the data conversion dependencies with Python 3.10 or later:
 
 ```bash
 python -m pip install -r requirements-core.txt
 ```
 
-上面只安装离线生成所需依赖。训练前请激活兼容的 ACT/PyTorch 环境，并
-设置适用的 ACT 源码路径（也可以在训练命令中用 `--act-root` 传入）：
+For training, activate a compatible ACT/PyTorch environment and set the path for the mode you want to use:
 
 ```bash
-# 真机：目录内有 train_server.py 以及它依赖的 policy、utils 等模块
+# Real-world ACT: contains train_server.py and its policy and utils modules.
 export ADATEMPO_REAL_ACT_ROOT=/path/to/real_act
 
-# ALOHA 仿真：目录内有 constants.py 和 act/imitate_episodes.py
+# ALOHA simulation ACT: contains constants.py and act/imitate_episodes.py.
 export ADATEMPO_SIM_ACT_ROOT=/path/to/aloha_act
 ```
 
-应使用与现有项目兼容的 ACT checkout：真机入口提供
-`discover_and_validate`、`make_loaders` 等接口；仿真入口提供可接收
-`train_args` 的 `main`。不是任意 ACT 仓库都能直接替换。
-这里依赖 ACT 模型和训练环境，但不会训练原速基线。
+Alternatively, pass `--act-root /path/to/checkout` to the training command. The ACT backends are not bundled. A real-world checkout must expose the training interfaces used by the adapter, including `discover_and_validate` and `make_loaders`. The simulation checkout must expose a `main` function that accepts a training arguments dictionary. A generic ACT checkout may not provide these interfaces.
 
-## 真机：以 Picking Cube 为例
+## Real-world example: Picking Cube
 
-**1. 传入 `cmin/cmax`，生成加速数据：**
+**Step 1: Generate accelerated training data.**
 
 ```bash
 python -m adatempo real-world generate \
@@ -39,25 +34,19 @@ python -m adatempo real-world generate \
   --cmin 1.90 --cmax 3.80
 ```
 
-**2. 直接用生成目录训练 ACT：**
+**Step 2: Train ACT on the generated run.**
 
 ```bash
 python -m adatempo real-world train --run runs/picking
 ```
 
-换任务时，第 1 条只换数据目录、输出目录和所需的 `cmin/cmax`；
-第 2 条指向同一个输出目录。不需要改代码、注册任务或输入任务名。
+The source directory must contain consecutively numbered `episode_*.hdf5` files starting at 0, with at least two episodes. Generation uses `/observations/qpos` with shape `(T, 14)`. Training also needs synchronized camera, joint, and action fields compatible with the ACT backend. Use `--episodes N` to select the first N episodes; otherwise all episodes are used.
 
-输入是从 0 连续编号的 `episode_*.hdf5`，生成时使用 `/observations/qpos`
-（T×14），训练还需要兼容 ACT 读取的同步相机、关节与动作字段。
-默认读完整目录；可用 `--episodes N` 指定前 N 条，至少两条。
-输出是 `runs/picking/labels/` 和 `run.json`。**原 HDF5 + 这些标签就是
-加速训练数据**：训练时按加速后的时间索引读取图像并插值关节目标，
-不另复制一套相机 HDF5。若移动了原数据目录，训练时加 `--source 新路径`。
+Generation writes `labels/` and `run.json`. Training reads the original HDF5 files together with the generated labels, resampling frames and joint targets on demand without duplicating the camera data. If the source dataset has moved, pass its new location with `--source` to the training command.
 
-## ALOHA 仿真：以 Transfer Cube 为例
+## ALOHA simulation example: Transfer Cube
 
-**1. 生成加速数据：**
+**Step 1: Generate accelerated training data.**
 
 ```bash
 python -m adatempo simulation generate \
@@ -65,23 +54,18 @@ python -m adatempo simulation generate \
   --cmin 1.85 --cmax 3.80
 ```
 
-**2. 用生成目录训练 ACT：**
+**Step 2: Train ACT on the generated run.**
 
 ```bash
 python -m adatempo simulation train --run runs/transfer
 ```
 
-换成 Insertion 或其他兼容的 ALOHA 数据时，只需替换数据路径、输出路径和加速上下限。
-源 HDF5 需要 `action`、
-`observations/qpos`、`observations/qvel` 和 `observations/images/top`。
-仿真输出含重采样后的 `dataset/episode_*.hdf5`；第二条命令自动读取它。
+The source episodes must contain `action`, `observations/qpos`, `observations/qvel`, and `observations/images/top`. Generation writes resampled HDF5 episodes under `dataset/`. Training finds them automatically through `run.json`.
 
-## 常用参数与检查
+## Options and verification
 
-- `--cmin` 和 `--cmax` 必须显式传入，要求 `1 <= cmin <= cmax`。
-  上面的值来自包内 [论文参数参考](configs/paper_tasks.json)，不代表已找回历史训练的精确配置。
-- 训练权重默认写到生成目录的 `act/`。可用 `--epochs`、`--chunk-size`、
-  `--batch-size`、`--seed` 调整训练；生成和训练都不覆盖非空输出目录。
-- 在训练命令后加 `--dry-run` 可先检查路径、显示将执行的命令，不启动训练。
-- 自测：`python -m unittest discover -s tests -v`。用合成 HDF5
-  验证离线生成、两条命令的参数衔接与缺失依赖检查；不验证 GPU 训练或论文结果。
+- To switch tasks, change the source, output, and acceleration bounds in the first command. Point the second command to the same output directory. No code changes are needed.
+- `--cmin` and `--cmax` are required and must satisfy `1 <= cmin <= cmax`. See the [paper parameter reference](configs/paper_tasks.json) for example bounds. These examples do not establish the exact settings of any historical training run.
+- Checkpoints are written to `act/` inside the run directory by default. Use `--epochs`, `--chunk-size`, `--batch-size`, and `--seed` to configure training. Neither command overwrites a nonempty output directory.
+- Add `--dry-run` to the training command to check paths and print the command without launching training.
+- Run `python -m unittest discover -s tests -v` to check both conversion modes and the training handoff with synthetic HDF5 inputs. These tests do not run GPU training or reproduce the paper results.
