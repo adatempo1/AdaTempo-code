@@ -1,9 +1,10 @@
-"""Two commands for AdaTempo data generation and ACT training."""
+"""AdaTempo data generation and ACT or Diffusion Policy training."""
 import argparse
 import json
 import math
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 
@@ -13,6 +14,7 @@ CONFIG = json.loads((HERE.parent / "configs" / "paper_tasks.json").read_text())
 SCRIPTS = {
     "real-world": ("real_world/generate.py", "real_world/train.py"),
     "simulation": ("simulation/aloha_generate.py", "simulation/aloha_train.py"),
+    "robomimic": ("robomimic/generate.py", "robomimic/train.py"),
 }
 
 
@@ -29,12 +31,14 @@ def generate(args, parser):
     source = args.source.expanduser().resolve()
     output = args.output.expanduser().resolve()
     empty_directory(output, parser, "--output")
-    if not source.is_dir():
-        parser.error(f"--source must be an episode directory: {source}")
     if source == output or source in output.parents:
         parser.error("--output must be outside the source dataset")
     if not (math.isfinite(args.cmin) and math.isfinite(args.cmax) and 1 <= args.cmin <= args.cmax):
         parser.error("require finite bounds with 1 <= cmin <= cmax")
+    if args.group == "robomimic":
+        return generate_robomimic(args, parser, source, output)
+    if not source.is_dir():
+        parser.error(f"--source must be an episode directory: {source}")
     count = args.episodes
     if count is None:
         count = len(list(source.glob("episode_*.hdf5")))
@@ -64,10 +68,53 @@ def generate(args, parser):
         "consensus_mode": args.consensus_mode,
         "labels": "labels", "accelerated_hdf5": "dataset" if args.group == "simulation" else None,
     }
+    write_run(output, metadata)
+    print(f"Ready for ACT training: {output / 'run.json'}", flush=True)
+    return 0
+
+
+def write_run(output, metadata):
     pending = output / "run.json.pending"
     pending.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     pending.replace(output / "run.json")
-    print(f"Ready for ACT training: {output / 'run.json'}", flush=True)
+
+
+def generate_robomimic(args, parser, source, output):
+    if not source.is_file():
+        parser.error(f"--source must be a Robomimic HDF5 file: {source}")
+    flags = [
+        "--source", source, "--output", output / "dataset.hdf5",
+        "--labels-dir", output / "labels", "--manifest", output / "manifest.json",
+        "--c-base", args.cmin, "--c-free", args.cmax, "--consensus-mode", args.consensus_mode,
+    ]
+    calibration = {
+        "--base-pos": args.base_pos, "--base-quat-wxyz": args.base_quat_wxyz,
+        "--eef-to-controller-rotvec": args.eef_to_controller_rotvec,
+    }
+    if args.confirm_absolute_actions:
+        flags += ["--confirm-absolute-actions"]
+    if args.reached_pose_labels:
+        flags += ["--reached-pose-labels"]
+        for option, values in calibration.items():
+            if values is None or not all(map(math.isfinite, values)):
+                parser.error(f"--reached-pose-labels requires finite calibration via {option}")
+            flags += [option, *values]
+        if not math.isclose(math.hypot(*args.base_quat_wxyz), 1, abs_tol=1e-5):
+            parser.error("--base-quat-wxyz must be a unit quaternion")
+    elif any(value is not None for value in calibration.values()):
+        parser.error("calibration flags require --reached-pose-labels")
+    result = launch(SCRIPTS["robomimic"][0], flags)
+    if result:
+        return result
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    write_run(output, {
+        "format": 1, "method": "AdaTempo", "group": args.group,
+        "source": str(source), "episodes": manifest["num_episodes"],
+        "cmin": args.cmin, "cmax": args.cmax, "consensus_mode": args.consensus_mode,
+        "action_label_schema": manifest["action_label_schema"],
+        "labels": "labels", "accelerated_hdf5": "dataset.hdf5",
+    })
+    print(f"Ready for Diffusion Policy training: {output / 'run.json'}", flush=True)
     return 0
 
 
@@ -81,6 +128,8 @@ def train(args, parser):
             or meta.get("group") != args.group
             or type(meta.get("episodes")) is not int or meta["episodes"] < 2):
         parser.error(f"{run}/run.json does not describe a compatible AdaTempo run")
+    if args.group == "robomimic":
+        return train_robomimic(args, parser, run)
     real = args.group == "real-world"
     root_env = "ADATEMPO_REAL_ACT_ROOT" if real else "ADATEMPO_SIM_ACT_ROOT"
     root_setting = args.act_root or os.environ.get(root_env)
@@ -121,10 +170,39 @@ def train(args, parser):
             "--batch-size", batch, "--seed", args.seed,
         ]
     if args.dry_run:
-        import shlex
         print(shlex.join([sys.executable, str(HERE / "backends" / SCRIPTS[args.group][1]), *map(str, flags)]))
         return 0
     return launch(SCRIPTS[args.group][1], flags)
+
+
+def train_robomimic(args, parser, run):
+    dataset = run / "dataset.hdf5"
+    if not dataset.is_file() or not (run / "manifest.json").is_file():
+        parser.error(f"missing generated Robomimic dataset or manifest in {run}")
+    root_setting = args.dp_root or os.environ.get("DIFFUSION_POLICY_ROOT")
+    if not root_setting:
+        parser.error("set DIFFUSION_POLICY_ROOT once, or pass --dp-root")
+    root = Path(root_setting).expanduser().resolve()
+    workspace = root / "diffusion_policy/workspace/train_diffusion_unet_hybrid_workspace.py"
+    if not (root / "train.py").is_file() or not workspace.is_file():
+        parser.error("--dp-root must point to a compatible Diffusion Policy checkout")
+    if "DP_DISABLE_ENV_RUNNER" not in workspace.read_text(encoding="utf-8"):
+        parser.error("DP workspace lacks offline training support; see the Robomimic setup in README.md")
+    output = args.output.expanduser().resolve() if args.output else run / "dp"
+    empty_directory(output, parser, "--output")
+    budget = args.epochs if args.epochs is not None else args.target_updates
+    if min(budget, args.batch_size) < 1:
+        parser.error("training budget and batch size must be positive")
+    if not 0 <= args.seed < 2**32:
+        parser.error("--seed must be in the range [0, 2**32)")
+    flags = ["--dataset", dataset, "--dp-root", root, "--output", output,
+             "--seed", args.seed, "--device", args.device, "--batch-size", args.batch_size,
+             "--epochs" if args.epochs is not None else "--target-updates", budget]
+    script = SCRIPTS[args.group][1]
+    if args.dry_run:
+        print(shlex.join([sys.executable, str(HERE / "backends" / script), *map(str, flags)]))
+        return 0
+    return launch(script, flags)
 
 
 def main(argv=None):
@@ -139,17 +217,32 @@ def main(argv=None):
         gen.add_argument("--cmax", "--c-max", type=float, required=True)
         gen.add_argument("--consensus-mode", choices=("paper", "legacy"), default="paper",
                          help="Use the paper's per-phase median (default) or the legacy smoothed median")
-        gen.add_argument("--episodes", type=int)
+        if group == "robomimic":
+            gen.add_argument("--confirm-absolute-actions", action="store_true")
+            gen.add_argument("--reached-pose-labels", action="store_true")
+            gen.add_argument("--base-pos", type=float, nargs=3)
+            gen.add_argument("--base-quat-wxyz", type=float, nargs=4)
+            gen.add_argument("--eef-to-controller-rotvec", type=float, nargs=3)
+        else:
+            gen.add_argument("--episodes", type=int)
         if group == "real-world":
             gen.add_argument("--active-arm", choices=("both", "left", "right"), default="both")
             gen.add_argument("--normalize-global-gate", action="store_true")
-        tr = stages.add_parser("train", help="Train ACT on the generated AdaTempo run")
+        tr = stages.add_parser("train", help="Train on the generated AdaTempo run")
         tr.add_argument("--run", type=Path, required=True)
-        tr.add_argument("--act-root", type=Path)
         tr.add_argument("--output", type=Path)
-        tr.add_argument("--epochs", type=int)
-        tr.add_argument("--chunk-size", type=int)
-        tr.add_argument("--batch-size", type=int)
+        if group == "robomimic":
+            tr.add_argument("--dp-root", type=Path)
+            tr.add_argument("--device", default="cuda:0")
+            budget = tr.add_mutually_exclusive_group()
+            budget.add_argument("--epochs", type=int)
+            budget.add_argument("--target-updates", type=int, default=121301)
+            tr.add_argument("--batch-size", type=int, default=64)
+        else:
+            tr.add_argument("--act-root", type=Path)
+            tr.add_argument("--epochs", type=int)
+            tr.add_argument("--chunk-size", type=int)
+            tr.add_argument("--batch-size", type=int)
         tr.add_argument("--seed", type=int, default=0)
         tr.add_argument("--dry-run", action="store_true", help="Check paths and print the training command")
         if group == "real-world":

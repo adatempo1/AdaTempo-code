@@ -1,0 +1,175 @@
+diff --git a/diffusion_policy/workspace/train_diffusion_unet_hybrid_workspace.py b/diffusion_policy/workspace/train_diffusion_unet_hybrid_workspace.py
+index 9219427..c66d6a7 100644
+--- a/diffusion_policy/workspace/train_diffusion_unet_hybrid_workspace.py
++++ b/diffusion_policy/workspace/train_diffusion_unet_hybrid_workspace.py
+@@ -79,9 +79,24 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
+         val_dataset = dataset.get_validation_dataset()
+         val_dataloader = DataLoader(val_dataset, **cfg.val_dataloader)
+ 
+-        self.model.set_normalizer(normalizer)
+-        if cfg.training.use_ema:
+-            self.ema_model.set_normalizer(normalizer)
++        # A pretrained-policy retiming run must stay in the checkpoint's
++        # original normalization coordinate system.  Replacing its normalizer
++        # with statistics from the temporally compressed dataset changes the
++        # meaning of every predicted action before the first optimizer step.
++        # Keep upstream behaviour as the default and opt in only for this
++        # recovery pipeline.
++        preserve_checkpoint_normalizer = os.environ.get(
++            'DP_PRESERVE_CHECKPOINT_NORMALIZER', '0').lower() in (
++                '1', 'true', 'yes', 'on')
++        if preserve_checkpoint_normalizer:
++            if not cfg.training.resume:
++                raise RuntimeError(
++                    'DP_PRESERVE_CHECKPOINT_NORMALIZER requires training.resume=true')
++            print('Preserving model and EMA normalizers loaded from checkpoint')
++        else:
++            self.model.set_normalizer(normalizer)
++            if cfg.training.use_ema:
++                self.ema_model.set_normalizer(normalizer)
+ 
+         # configure lr scheduler
+         lr_scheduler = get_scheduler(
+@@ -102,13 +117,31 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
+             ema = hydra.utils.instantiate(
+                 cfg.ema,
+                 model=self.ema_model)
+-
+-        # configure env
+-        env_runner: BaseImageRunner
+-        env_runner = hydra.utils.instantiate(
+-            cfg.task.env_runner,
+-            output_dir=self.output_dir)
+-        assert isinstance(env_runner, BaseImageRunner)
++            # A weights-only fine-tune checkpoint intentionally omits the EMA
++            # helper object.  Starting its warmup from zero would make the
++            # first update use decay=0 and overwrite a high-quality pretrained
++            # EMA with the non-EMA model.  Resume its decay schedule from the
++            # restored training step instead.
++            resume_ema_step = os.environ.get('DP_RESUME_EMA_STEP')
++            if resume_ema_step is not None:
++                ema.optimization_step = int(resume_ema_step)
++                print(
++                    'Resuming EMA decay schedule from explicit step='
++                    f'{ema.optimization_step}')
++
++        # Environment construction is optional for offline fine-tuning.  The
++        # original launcher instantiated 50 subprocess environments per
++        # candidate (250 total), exhausting the host before training began.
++        disable_env_runner = os.environ.get(
++            'DP_DISABLE_ENV_RUNNER', '0').lower() in ('1', 'true', 'yes', 'on')
++        env_runner: BaseImageRunner = None
++        if disable_env_runner:
++            print('Offline fine-tuning: environment runner disabled')
++        else:
++            env_runner = hydra.utils.instantiate(
++                cfg.task.env_runner,
++                output_dir=self.output_dir)
++            assert isinstance(env_runner, BaseImageRunner)
+ 
+         # configure logging
+         wandb_run = wandb.init(
+@@ -138,6 +171,22 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
+         # save batch for sampling
+         train_sampling_batch = None
+ 
++        # Optional rollout-based early stopping.  It is deliberately gated by
++        # an environment variable so the upstream training behavior and the
++        # official configuration remain unchanged unless explicitly enabled
++        # by the deployment launcher.
++        early_stop_enabled = os.environ.get('DP_EARLY_STOP', '0').lower() in (
++            '1', 'true', 'yes', 'on')
++        early_stop_min_epoch = int(os.environ.get('DP_EARLY_STOP_MIN_EPOCH', '1000'))
++        early_stop_patience = int(os.environ.get('DP_EARLY_STOP_PATIENCE', '4'))
++        early_stop_max_epoch = int(os.environ.get('DP_EARLY_STOP_MAX_EPOCH', '1500'))
++        early_stop_best_score = None
++        early_stop_bad_rollouts = 0
++        if early_stop_enabled:
++            print(
++                f"Early-stop guard enabled: min_epoch={early_stop_min_epoch} "
++                f"patience={early_stop_patience} max_epoch={early_stop_max_epoch}")
++
+         if cfg.training.debug:
+             cfg.training.num_epochs = 2
+             cfg.training.max_train_steps = 3
+@@ -211,11 +260,27 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
+                 policy.eval()
+ 
+                 # run rollout
+-                if (self.epoch % cfg.training.rollout_every) == 0:
++                if env_runner is not None and (self.epoch % cfg.training.rollout_every) == 0:
+                     runner_log = env_runner.run(policy)
+                     # log all
+                     step_log.update(runner_log)
+ 
++                    if early_stop_enabled:
++                        rollout_score = None
++                        for score_key in ('test/mean_score', 'test_mean_score', 'mean_score'):
++                            if score_key in runner_log:
++                                rollout_score = float(runner_log[score_key])
++                                break
++                        if rollout_score is not None:
++                            if (early_stop_best_score is None
++                                    or rollout_score > early_stop_best_score + 1e-12):
++                                early_stop_best_score = rollout_score
++                                early_stop_bad_rollouts = 0
++                            elif self.epoch >= early_stop_min_epoch:
++                                early_stop_bad_rollouts += 1
++                            step_log['early_stop_best_score'] = early_stop_best_score
++                            step_log['early_stop_bad_rollouts'] = early_stop_bad_rollouts
++
+                 # run validation
+                 if (self.epoch % cfg.training.val_every) == 0:
+                     with torch.no_grad():
+@@ -261,6 +326,16 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
+                     if cfg.checkpoint.save_last_snapshot:
+                         self.save_snapshot()
+ 
++                    # Offline retiming runs have no rollout metric for the
++                    # upstream Top-K manager.  Keep deterministic stage
++                    # checkpoints so an external paired evaluator can select
++                    # by real task success instead of validation loss alone.
++                    if disable_env_runner and 'val_loss' in step_log:
++                        offline_ckpt_path = os.path.join(
++                            self.output_dir, 'checkpoints',
++                            f'epoch={self.epoch:04d}-val_loss={step_log["val_loss"]:.6f}.ckpt')
++                        self.save_checkpoint(path=offline_ckpt_path)
++
+                     # sanitize metric names
+                     metric_dict = dict()
+                     for key, value in step_log.items():
+@@ -270,7 +345,13 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
+                     # We can't copy the last checkpoint here
+                     # since save_checkpoint uses threads.
+                     # therefore at this point the file might have been empty!
+-                    topk_ckpt_path = topk_manager.get_ckpt_path(metric_dict)
++                    monitor_key = cfg.checkpoint.topk.monitor_key
++                    topk_ckpt_path = None
++                    if monitor_key in metric_dict:
++                        topk_ckpt_path = topk_manager.get_ckpt_path(metric_dict)
++                    elif not disable_env_runner:
++                        raise KeyError(
++                            f'Top-K monitor key {monitor_key!r} missing from metrics')
+ 
+                     if topk_ckpt_path is not None:
+                         self.save_checkpoint(path=topk_ckpt_path)
+@@ -281,6 +362,19 @@ class TrainDiffusionUnetHybridWorkspace(BaseWorkspace):
+                 # log of last step is combined with validation and rollout
+                 wandb_run.log(step_log, step=self.global_step)
+                 json_logger.log(step_log)
++
++                if early_stop_enabled:
++                    reached_cap = self.epoch >= early_stop_max_epoch
++                    patience_exhausted = (
++                        self.epoch >= early_stop_min_epoch
++                        and early_stop_bad_rollouts >= early_stop_patience)
++                    if reached_cap or patience_exhausted:
++                        reason = 'max_epoch' if reached_cap else 'rollout_patience'
++                        print(
++                            f"Early-stop triggered at epoch={self.epoch} "
++                            f"reason={reason} best_score={early_stop_best_score} "
++                            f"bad_rollouts={early_stop_bad_rollouts}")
++                        break
+                 self.global_step += 1
+                 self.epoch += 1
+ 
