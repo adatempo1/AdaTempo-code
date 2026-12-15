@@ -10,6 +10,7 @@ sidecars instead of duplicating the three-camera HDF5 dataset.
 from __future__ import annotations
 
 import argparse
+from adatempo.tempo import add_protocol_arg, consensus_for_run, interpolate_profile, plan
 import hashlib
 import json
 import math
@@ -61,14 +62,16 @@ def resample_by_progress(values: np.ndarray, progress: np.ndarray, grid: np.ndar
 
 
 def dtw_phase_map(features: np.ndarray, progress: np.ndarray,
-                  ref_features: np.ndarray, ref_progress: np.ndarray) -> tuple[np.ndarray, float]:
+                  ref_features: np.ndarray, ref_progress: np.ndarray, *, paper=False) -> tuple[np.ndarray, float]:
     local = cdist(features, ref_features, metric="sqeuclidean")
-    local += 0.08 * (progress[:, None] - ref_progress[None, :]) ** 2
+    local += (0.17 if paper else 0.08) * (progress[:, None] - ref_progress[None, :]) ** 2
     rows, cols = local.shape
     accumulated = np.full((rows + 1, cols + 1), np.inf)
     predecessor = np.zeros((rows, cols), dtype=np.uint8)
     accumulated[0, 0] = 0.0
-    penalty = max(float(np.median(local)) * 0.01, 1e-10)
+    penalty = float(np.median(local)) * 0.01
+    if not paper:
+        penalty = max(penalty, 1e-10)
     for row in range(1, rows + 1):
         for col in range(1, cols + 1):
             candidates = (accumulated[row - 1, col - 1],
@@ -96,16 +99,18 @@ def dtw_phase_map(features: np.ndarray, progress: np.ndarray,
         if ref_indices:
             last = float(np.median(ref_progress[ref_indices]))
         phase[idx] = last
-    phase = np.maximum.accumulate(gaussian_filter1d(phase, sigma=0.8, mode="nearest"))
+    if not paper:
+        phase = gaussian_filter1d(phase, sigma=0.8, mode="nearest")
+    phase = np.maximum.accumulate(phase)
     span = float(phase[-1] - phase[0])
     phase = np.linspace(0.0, 1.0, rows) if span <= 1e-9 else (phase - phase[0]) / span
     return phase, float(accumulated[rows, cols] / max(rows + cols, 1))
 
 
-def phase_tempo_profile(phase: np.ndarray, bins: int, smooth_bins: float) -> np.ndarray:
+def phase_tempo_profile(phase: np.ndarray, bins: int, smooth_bins: float, *, paper=False) -> np.ndarray:
     occupancy, _ = np.histogram(phase, bins=np.linspace(0.0, 1.0, bins + 1))
     occupancy = gaussian_filter1d(occupancy.astype(float), sigma=smooth_bins, mode="nearest")
-    relative_rate = 1.0 / np.maximum(occupancy, 1e-3)
+    relative_rate = 1.0 / (occupancy + 1e-8 if paper else np.maximum(occupancy, 1e-3))
     return (rankdata(relative_rate, method="average") - 1.0) / max(bins - 1, 1)
 
 
@@ -125,6 +130,7 @@ def build_phase(c_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 def parse_args():
     parser = argparse.ArgumentParser()
+    add_protocol_arg(parser)
     parser.add_argument("--source-dir", required=True)
     parser.add_argument("--labels-dir", required=True)
     parser.add_argument("--episodes", type=int, default=50)
@@ -190,7 +196,7 @@ def main() -> None:
         item["features"] = np.column_stack([
             motion,
             args.gripper_weight * (item["smoothed"][:, gripper] - gripper_center) / scale[gripper],
-            0.30 * progress,
+            *([0.30 * progress] if args.protocol == "compatible" else []),
         ])
 
     grid = np.linspace(0.0, 1.0, args.reference_points)
@@ -208,22 +214,15 @@ def main() -> None:
     bin_centers = (np.arange(args.phase_bins) + 0.5) / args.phase_bins
     for item in episodes:
         phase, cost = dtw_phase_map(item["features"], item["progress"],
-                                    reference["features"], reference["progress"])
+                                    reference["features"], reference["progress"],
+                                    paper=args.protocol == "paper")
         item["aligned_phase"] = phase
-        profiles.append(phase_tempo_profile(phase, args.phase_bins, args.tempo_smooth_bins))
+        profiles.append(phase_tempo_profile(phase, args.phase_bins, args.tempo_smooth_bins, paper=args.protocol == "paper"))
         costs.append(cost)
         print(f"DTW_ALIGNED episode={item['episode']} cost={cost:.6f}", flush=True)
 
     profiles_array = np.stack(profiles)
-    consensus = np.median(profiles_array, axis=0)
-    if args.consensus_mode == "legacy":
-        consensus = gaussian_filter1d(consensus, sigma=args.tempo_smooth_bins, mode="nearest")
-    robust_mad = np.median(np.abs(profiles_array - consensus[None]), axis=0)
-    confidence_bins = 1.0 / (1.0 + (robust_mad / args.confidence_mad_scale) ** 2)
-    boundary = ((bin_centers < args.boundary_phase) |
-                (bin_centers > 1.0 - args.boundary_phase))
-    consensus[boundary] = 0.0
-    confidence_bins[boundary] = 0.0
+    consensus, confidence_bins = consensus_for_run(profiles_array, bin_centers, args)
     loo_rhos = []
     for i in range(len(episodes)):
         result = spearmanr(profiles_array[i], np.median(np.delete(profiles_array, i, axis=0), axis=0))
@@ -235,29 +234,30 @@ def main() -> None:
     if args.normalize_global_gate:
         raw_gate_max = 0.0
         for item in episodes:
-            tempo = np.interp(item["aligned_phase"], bin_centers, consensus,
-                              left=0.0, right=0.0)
-            confidence = np.interp(item["aligned_phase"], bin_centers, confidence_bins,
-                                   left=0.0, right=0.0)
+            tempo = interpolate_profile(item["aligned_phase"], bin_centers, consensus, args)
+            confidence = interpolate_profile(item["aligned_phase"], bin_centers, confidence_bins, args)
             raw_gate_max = max(raw_gate_max, float(np.max(tempo * confidence)))
         if not np.isfinite(raw_gate_max) or raw_gate_max <= 1e-12:
             raise RuntimeError(f"Cannot normalize degenerate global gate: {raw_gate_max}")
 
     records, all_speeds = [], []
     for item in episodes:
-        tempo = np.interp(item["aligned_phase"], bin_centers, consensus, left=0.0, right=0.0)
-        confidence = np.interp(item["aligned_phase"], bin_centers, confidence_bins, left=0.0, right=0.0)
+        tempo = interpolate_profile(item["aligned_phase"], bin_centers, consensus, args)
+        confidence = interpolate_profile(item["aligned_phase"], bin_centers, confidence_bins, args)
         raw_gate = tempo * confidence
         gate = np.clip(raw_gate / raw_gate_max, 0.0, 1.0) ** args.gamma
-        prior = args.c_base + (args.c_free - args.c_base) * gate
-        lookahead = np.asarray([reduce_lookahead(prior, i, args.lookahead,
-                                                args.softmin_temperature)
-                                for i in range(len(prior))], np.float32)
-        speed = np.empty(len(prior), np.float32)
-        speed[0] = args.c_base
-        for i in range(1, len(speed)):
-            speed[i] = speed[i - 1] + np.clip(lookahead[i] - speed[i - 1],
-                                             -args.slew_down, args.slew_up)
+        if args.protocol == "paper":
+            prior, lookahead, speed = plan(gate, args)
+        else:
+            prior = args.c_base + (args.c_free - args.c_base) * gate
+            lookahead = np.asarray([reduce_lookahead(prior, i, args.lookahead,
+                                                    args.softmin_temperature)
+                                    for i in range(len(prior))], np.float32)
+            speed = np.empty(len(prior), np.float32)
+            speed[0] = args.c_base
+            for i in range(1, len(speed)):
+                speed[i] = speed[i - 1] + np.clip(lookahead[i] - speed[i - 1],
+                                                 -args.slew_down, args.slew_up)
         phase, next_phase = build_phase(speed)
         out = labels_dir / f"episode_{item['episode']}.npz"
         np.savez_compressed(out, episode=np.int32(item["episode"]),
@@ -279,7 +279,7 @@ def main() -> None:
     manifest = {
         "schema_version": 1,
         "method": "Robomimic-style DTW-consensus virtual-phase ACT sidecars",
-        "source_archive": "/home/caojiale/tmp/robomimic_style_insertion_dtw_label_code_20260824.tar.gz",
+        "source_archive": "robomimic_style_insertion_dtw_label_code_20260824.tar.gz",
         "source_dir": str(source_dir),
         "trajectory_source": "observations/qpos (executed follower joints)",
         "episodes": args.episodes,

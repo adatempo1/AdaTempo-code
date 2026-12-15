@@ -125,7 +125,11 @@ class WorkflowTests(unittest.TestCase):
                                           "--cmin", "4", "--cmax", "2").returncode, 0)
         self.assertEqual(self.generate("real-world", out,
                                        "--cmin", "1.9", "--cmax", "3.8").returncode, 0)
-        missing = self.command("real-world", "train", "--run", out)
+        bundled = self.command("real-world", "train", "--run", out, "--dry-run")
+        self.assertEqual(bundled.returncode, 0, bundled.stderr)
+        self.assertIn(str(ROOT / "real/act"), bundled.stdout)
+        missing = self.command("real-world", "train", "--run", out,
+                               "--act-root", self.root / "missing", "--dry-run")
         self.assertNotEqual(missing.returncode, 0)
         self.assertIn("ADATEMPO_REAL_ACT_ROOT", missing.stderr)
         self.assertNotEqual(self.generate("real-world", out,

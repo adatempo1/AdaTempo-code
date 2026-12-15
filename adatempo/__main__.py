@@ -19,7 +19,9 @@ SCRIPTS = {
 
 
 def launch(script, args):
-    return subprocess.call([sys.executable, str(HERE / "backends" / script), *map(str, args)])
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(HERE.parent), env.get("PYTHONPATH"))))
+    return subprocess.call([sys.executable, str(HERE / "backends" / script), *map(str, args)], env=env)
 
 
 def empty_directory(path, parser, flag):
@@ -50,7 +52,7 @@ def generate(args, parser):
     flags = [
         "--source-dir", source, "--labels-dir", output / "labels", "--episodes", count,
         "--c-base", args.cmin, "--c-free", args.cmax,
-        "--consensus-mode", args.consensus_mode,
+        "--consensus-mode", args.consensus_mode, "--protocol", args.protocol,
         "--phase-bins", CONFIG["phase_bins"], "--reference-points", CONFIG["reference_points"],
     ]
     if args.group == "real-world":
@@ -65,7 +67,7 @@ def generate(args, parser):
     metadata = {
         "format": 1, "method": "AdaTempo", "group": args.group,
         "source": str(source), "episodes": count, "cmin": args.cmin, "cmax": args.cmax,
-        "consensus_mode": args.consensus_mode,
+        "consensus_mode": args.consensus_mode, "protocol": args.protocol,
         "labels": "labels", "accelerated_hdf5": "dataset" if args.group == "simulation" else None,
     }
     write_run(output, metadata)
@@ -85,7 +87,7 @@ def generate_robomimic(args, parser, source, output):
     flags = [
         "--source", source, "--output", output / "dataset.hdf5",
         "--labels-dir", output / "labels", "--manifest", output / "manifest.json",
-        "--c-base", args.cmin, "--c-free", args.cmax, "--consensus-mode", args.consensus_mode,
+        "--c-base", args.cmin, "--c-free", args.cmax, "--consensus-mode", args.consensus_mode, "--protocol", args.protocol,
     ]
     calibration = {
         "--base-pos": args.base_pos, "--base-quat-wxyz": args.base_quat_wxyz,
@@ -110,7 +112,7 @@ def generate_robomimic(args, parser, source, output):
     write_run(output, {
         "format": 1, "method": "AdaTempo", "group": args.group,
         "source": str(source), "episodes": manifest["num_episodes"],
-        "cmin": args.cmin, "cmax": args.cmax, "consensus_mode": args.consensus_mode,
+        "cmin": args.cmin, "cmax": args.cmax, "consensus_mode": args.consensus_mode, "protocol": args.protocol,
         "action_label_schema": manifest["action_label_schema"],
         "labels": "labels", "accelerated_hdf5": "dataset.hdf5",
     })
@@ -132,9 +134,8 @@ def train(args, parser):
         return train_robomimic(args, parser, run)
     real = args.group == "real-world"
     root_env = "ADATEMPO_REAL_ACT_ROOT" if real else "ADATEMPO_SIM_ACT_ROOT"
-    root_setting = args.act_root or os.environ.get(root_env)
-    if not root_setting:
-        parser.error(f"set {root_env} once, or pass --act-root")
+    bundled = HERE.parent / ("real/act" if real else "sim")
+    root_setting = args.act_root or os.environ.get(root_env) or bundled
     root = Path(root_setting).expanduser().resolve()
     required = ("train_server.py",) if real else ("constants.py", "act/imitate_episodes.py")
     if any(not (root / name).is_file() for name in required):
@@ -215,6 +216,8 @@ def main(argv=None):
         gen.add_argument("--output", type=Path, required=True)
         gen.add_argument("--cmin", "--c-min", type=float, required=True)
         gen.add_argument("--cmax", "--c-max", type=float, required=True)
+        gen.add_argument("--protocol", choices=("compatible", "paper"), default="compatible",
+                         help="Preserve prior retiming by default, or use the paper's schedule")
         gen.add_argument("--consensus-mode", choices=("paper", "legacy"), default="paper",
                          help="Use the paper's per-phase median (default) or the legacy smoothed median")
         if group == "robomimic":

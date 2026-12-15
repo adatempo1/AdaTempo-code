@@ -1,0 +1,14 @@
+# ACT: install torch 2.7.1 / torchvision 0.22.1 for your CUDA version first.
+numpy==1.23.3
+scipy==1.9.1
+h5py==3.8.0
+opencv-python-headless==4.8.1.78
+einops
+ipython
+matplotlib==3.7.5
+packaging
+tqdm
+# ALOHA simulation only
+gym==0.26.2
+dm-control==1.0.9
+mujoco==2.3.3

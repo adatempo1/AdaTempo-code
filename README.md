@@ -8,7 +8,9 @@ Convert demonstrations with AdaTempo, then train a policy on the accelerated dat
 | `simulation` | ALOHA simulation episodes | ACT |
 | `robomimic` | Robomimic image demonstrations (e.g., Can, Lift, Square) | Diffusion Policy |
 
-This repository includes AdaTempo generation and training adapters, not baseline experiments, DemoSpeedup, rollout evaluation, or robot deployment. The policy implementations, datasets, and weights are not bundled.
+Use the commands below with your own compatible data and any finite bounds satisfying `1 <= cmin <= cmax`. No paper dataset fingerprint is required. For the fixed benchmark workflow (including ACT and DP simulation rollouts and SOD), see [Paper-protocol reproduction](REPRODUCE.md).
+
+The merged distribution includes compatible ACT backends and ALOHA simulation assets. The external Diffusion Policy environment, demonstrations and weights are not bundled. Baseline training, DemoSpeedup, and physical robot deployment are out of scope. This local review package is not a verified release of the paper checkpoints or results; see [provenance and redistribution checks](PROVENANCE.md).
 
 ## Setup
 
@@ -18,17 +20,7 @@ From the repository root, install the data conversion dependencies with Python 3
 python -m pip install -r requirements-core.txt
 ```
 
-For training, activate a compatible ACT/PyTorch environment and set the path for the mode you want to use:
-
-```bash
-# Real-world ACT: contains train_server.py and its policy and utils modules.
-export ADATEMPO_REAL_ACT_ROOT=/path/to/real_act
-
-# ALOHA simulation ACT: contains constants.py and act/imitate_episodes.py.
-export ADATEMPO_SIM_ACT_ROOT=/path/to/aloha_act
-```
-
-Alternatively, pass `--act-root /path/to/checkout` to the training command. The ACT backends are not bundled. A real-world checkout must expose the training interfaces used by the adapter, including `discover_and_validate` and `make_loaders`. The simulation checkout must expose a `main` function that accepts a training arguments dictionary. A generic ACT checkout may not provide these interfaces.
+For ACT training, install matching PyTorch and torchvision builds and the ACT dependencies listed in [dependencies/act.txt](dependencies/act.txt), in a separate compatible environment. The bundled defaults are `real/act` and `sim`. Use `--act-root`, `ADATEMPO_REAL_ACT_ROOT` or `ADATEMPO_SIM_ACT_ROOT` to override them. An external checkout must provide the same training interfaces; a generic ACT checkout may not match.
 
 ## Real-world example: Picking Cube
 
@@ -113,6 +105,12 @@ The DP launcher uses the historical image U-Net recipe. It does not run simulato
 - Add `--dry-run` to the training command to check paths and print the command without launching training.
 - Run `python -m unittest discover -s tests -v` to check all three backends and consensus modes with synthetic HDF5 inputs. If Hydra is installed, the suite also tests the DP training handoff with a stand-in workspace. These tests do not run GPU training or reproduce the paper results.
 
+## Choose an algorithm protocol
+
+- `--protocol compatible` (default for `python -m adatempo`) preserves the prior boundary handling, alignment and speed schedule of GitHub commit `1fecfe6`. Existing runs and CLI options still work.
+- `--protocol paper` is optional even with custom data and bounds. It uses the paper's phase alignment, boundary clamp, soft-min schedule and DP interpolation convention. It is independent of `--consensus-mode`. It does not set task calibration or imply that the output reproduces the published numbers.
+- The separate `reproduce.py` launcher pins both `--protocol paper` and `--consensus-mode paper`, selects the task's published bounds and applies the available dataset, train and evaluation checks.
+
 ## Compare paper and legacy consensus
 
 All three generators default to `--consensus-mode paper`: at each aligned phase bin, compute the median across demonstrations and measure the median absolute deviation (MAD) from that same median, as in Eq. (5). There is no extra smoothing of the median across bins in this mode. `--consensus-mode legacy` preserves the previous behavior: smooth the median across bins before using it as the consensus and as the center for the deviation calculation. Both modes retain the existing preprocessing and downstream speed controls.
@@ -120,8 +118,8 @@ All three generators default to `--consensus-mode paper`: at each aligned phase 
 For an A/B comparison, use the same source and speed bounds and generate into two separate directories. For example:
 
 ```bash
-python -m adatempo simulation generate --source /path/to/episodes --output runs/paper --cmin 1.9 --cmax 3.8 --consensus-mode paper
-python -m adatempo simulation generate --source /path/to/episodes --output runs/legacy --cmin 1.9 --cmax 3.8 --consensus-mode legacy
+python -m adatempo simulation generate --source /path/to/episodes --output runs/paper --cmin 1.9 --cmax 3.8 --protocol paper --consensus-mode paper
+python -m adatempo simulation generate --source /path/to/episodes --output runs/legacy --cmin 1.9 --cmax 3.8 --protocol paper --consensus-mode legacy
 ```
 
 For real robot or Robomimic data, use `real-world` or `robomimic` with the corresponding source format. The chosen mode is recorded in `run.json` and in the backend manifest. To train the two runs, pass each directory separately to the corresponding `train --run` command with the same training settings. For DP, use the same `--target-updates` rather than the same number of epochs if the retimed datasets yield different numbers of training windows.

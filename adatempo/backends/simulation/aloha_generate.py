@@ -15,6 +15,7 @@ identical to the predictor experiments.
 from __future__ import annotations
 
 import argparse
+from adatempo.tempo import add_protocol_arg, consensus_for_run, interpolate_profile, plan
 import hashlib
 import json
 import math
@@ -94,14 +95,16 @@ def resample_by_progress(values: np.ndarray, progress: np.ndarray, grid: np.ndar
 
 
 def dtw_phase_map(features: np.ndarray, progress: np.ndarray,
-                  ref_features: np.ndarray, ref_progress: np.ndarray) -> tuple[np.ndarray, float]:
+                  ref_features: np.ndarray, ref_progress: np.ndarray, *, paper=False) -> tuple[np.ndarray, float]:
     local = cdist(features, ref_features, metric="sqeuclidean")
-    local += 0.08 * (progress[:, None] - ref_progress[None, :]) ** 2
+    local += (0.17 if paper else 0.08) * (progress[:, None] - ref_progress[None, :]) ** 2
     rows, columns = local.shape
     accumulated = np.full((rows + 1, columns + 1), np.inf, dtype=np.float64)
     predecessor = np.zeros((rows, columns), dtype=np.uint8)
     accumulated[0, 0] = 0.0
-    penalty = max(float(np.median(local)) * 0.01, 1e-10)
+    penalty = float(np.median(local)) * 0.01
+    if not paper:
+        penalty = max(penalty, 1e-10)
     for row in range(1, rows + 1):
         for column in range(1, columns + 1):
             candidates = (
@@ -132,18 +135,19 @@ def dtw_phase_map(features: np.ndarray, progress: np.ndarray,
         if ref_indices:
             last = float(np.median(ref_progress[ref_indices]))
         phase[idx] = last
-    phase = gaussian_filter1d(phase, sigma=0.8, mode="nearest")
+    if not paper:
+        phase = gaussian_filter1d(phase, sigma=0.8, mode="nearest")
     phase = np.maximum.accumulate(phase)
     span = float(phase[-1] - phase[0])
     phase = np.linspace(0.0, 1.0, rows) if span <= 1e-9 else (phase - phase[0]) / span
     return phase, float(accumulated[rows, columns] / max(rows + columns, 1))
 
 
-def phase_tempo_profile(phase: np.ndarray, bins: int, smooth_bins: float) -> np.ndarray:
+def phase_tempo_profile(phase: np.ndarray, bins: int, smooth_bins: float, *, paper=False) -> np.ndarray:
     edges = np.linspace(0.0, 1.0, bins + 1)
     occupancy, _ = np.histogram(phase, bins=edges)
     occupancy = gaussian_filter1d(occupancy.astype(np.float64), sigma=smooth_bins, mode="nearest")
-    relative_rate = 1.0 / np.maximum(occupancy, 1e-3)
+    relative_rate = 1.0 / (occupancy + 1e-8 if paper else np.maximum(occupancy, 1e-3))
     return (rankdata(relative_rate, method="average") - 1.0) / max(bins - 1, 1)
 
 
@@ -169,7 +173,7 @@ def build_dtw_labels(source_dir: Path, args) -> tuple[list[dict], dict]:
         item["features"] = np.column_stack([
             motion,
             args.gripper_weight * (action[:, gripper_indices] - gripper_center) / scale[gripper_indices],
-            0.30 * item["progress"],
+            *([0.30 * item["progress"]] if args.protocol == "compatible" else []),
         ])
     grid = np.linspace(0.0, 1.0, args.reference_points)
     resampled = np.stack([resample_by_progress(item["features"], item["progress"], grid) for item in episodes])
@@ -183,21 +187,15 @@ def build_dtw_labels(source_dir: Path, args) -> tuple[list[dict], dict]:
     profiles, costs = [], []
     bin_centers = (np.arange(args.phase_bins, dtype=np.float64) + 0.5) / args.phase_bins
     for item in episodes:
-        phase, cost = dtw_phase_map(item["features"], item["progress"], reference["features"], reference["progress"])
+        phase, cost = dtw_phase_map(item["features"], item["progress"], reference["features"], reference["progress"],
+                                    paper=args.protocol == "paper")
         item["aligned_phase"] = phase
-        item["profile"] = phase_tempo_profile(phase, args.phase_bins, args.tempo_smooth_bins)
+        item["profile"] = phase_tempo_profile(phase, args.phase_bins, args.tempo_smooth_bins, paper=args.protocol == "paper")
         profiles.append(item["profile"])
         costs.append(cost)
         print(f"DTW_ALIGNED episode={item['episode']} cost={cost:.6f}", flush=True)
     profiles_array = np.stack(profiles)
-    consensus = np.median(profiles_array, axis=0)
-    if args.consensus_mode == "legacy":
-        consensus = gaussian_filter1d(consensus, sigma=args.tempo_smooth_bins, mode="nearest")
-    robust_mad = np.median(np.abs(profiles_array - consensus[None, :]), axis=0)
-    confidence_bins = 1.0 / (1.0 + (robust_mad / args.confidence_mad_scale) ** 2)
-    boundary = (bin_centers < args.boundary_phase) | (bin_centers > 1.0 - args.boundary_phase)
-    consensus[boundary] = 0.0
-    confidence_bins[boundary] = 0.0
+    consensus, confidence_bins = consensus_for_run(profiles_array, bin_centers, args)
     loo_rhos = []
     for idx in range(len(episodes)):
         result = spearmanr(profiles_array[idx], np.median(np.delete(profiles_array, idx, axis=0), axis=0))
@@ -205,8 +203,8 @@ def build_dtw_labels(source_dir: Path, args) -> tuple[list[dict], dict]:
         if np.isfinite(rho):
             loo_rhos.append(float(rho))
     for item in episodes:
-        item["tempo_label"] = np.interp(item["aligned_phase"], bin_centers, consensus, left=0.0, right=0.0)
-        item["confidence"] = np.interp(item["aligned_phase"], bin_centers, confidence_bins, left=0.0, right=0.0)
+        item["tempo_label"] = interpolate_profile(item["aligned_phase"], bin_centers, consensus, args)
+        item["confidence"] = interpolate_profile(item["aligned_phase"], bin_centers, confidence_bins, args)
     return episodes, {
         "reference_episode": int(reference["episode"]),
         "reference_medoid_score": float(medoid_scores[reference_index]),
@@ -241,6 +239,7 @@ def compression_kwargs() -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
+    add_protocol_arg(parser)
     parser.add_argument("--source-dir", required=True)
     parser.add_argument("--labels-dir", required=True)
     parser.add_argument("--output-dir", required=True)
@@ -268,16 +267,17 @@ def main() -> None:
     labels_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     mode_file = output_dir / ".consensus-mode"
+    mode_key = args.consensus_mode if args.protocol == "compatible" else f"paper:{args.consensus_mode}"
     if args.resume:
-        previous_mode = args.consensus_mode
+        previous_mode = mode_key
         if mode_file.exists():
             previous_mode = mode_file.read_text().strip()
         elif any(labels_dir.glob("episode_*.npz")) or any(output_dir.glob("episode_*.hdf5")):
             previous_mode = "legacy"  # Outputs created before modes were introduced.
-        if previous_mode != args.consensus_mode:
+        if previous_mode != mode_key:
             parser.error(f"cannot resume {previous_mode} outputs with {args.consensus_mode} consensus; "
                          "choose the matching mode or use new output directories")
-    mode_file.write_text(args.consensus_mode + "\n")
+    mode_file.write_text(mode_key + "\n")
     dtw_episodes, dtw_meta = build_dtw_labels(source_dir, args)
     print(f"Robomimic-style DTW labeler episodes={args.episodes}", flush=True)
 
@@ -297,15 +297,18 @@ def main() -> None:
         tempo_label = np.asarray(item["tempo_label"], dtype=np.float32)
         confidence = np.asarray(item["confidence"], dtype=np.float32)
         gate = np.clip(tempo_label * confidence, 0.0, 1.0) ** float(args.gamma)
-        speed_prior = float(args.c_base) + (float(args.c_free) - float(args.c_base)) * gate
-        speed_lookahead = np.asarray([
-            reduce_lookahead(speed_prior, i, args.lookahead, args.softmin_temperature)
-            for i in range(len(action))
-        ], dtype=np.float32)
-        c_target = np.empty(len(action), dtype=np.float32)
-        c_target[0] = float(args.c_base)
-        for i in range(1, len(action)):
-            c_target[i] = slew(c_target[i - 1], speed_lookahead[i], args.slew_up, args.slew_down)
+        if args.protocol == "paper":
+            speed_prior, speed_lookahead, c_target = plan(gate, args)
+        else:
+            speed_prior = float(args.c_base) + (float(args.c_free) - float(args.c_base)) * gate
+            speed_lookahead = np.asarray([
+                reduce_lookahead(speed_prior, i, args.lookahead, args.softmin_temperature)
+                for i in range(len(action))
+            ], dtype=np.float32)
+            c_target = np.empty(len(action), dtype=np.float32)
+            c_target[0] = float(args.c_base)
+            for i in range(1, len(action)):
+                c_target[i] = slew(c_target[i - 1], speed_lookahead[i], args.slew_up, args.slew_down)
         np.savez_compressed(
             label_path,
             episode=np.int32(episode),
@@ -401,7 +404,7 @@ def main() -> None:
         "max_length": max_len,
         "parameters": {k: getattr(args, k) for k in (
             "c_base", "c_free", "gamma", "phase_bins", "reference_points",
-            "smooth_sigma", "tempo_smooth_bins", "gripper_weight", "consensus_mode",
+            "smooth_sigma", "tempo_smooth_bins", "gripper_weight", "consensus_mode", "protocol",
             "confidence_mad_scale", "boundary_phase", "lookahead",
             "softmin_temperature", "slew_up", "slew_down")},
         "episode_records": [{"episode": int(r["episode"]), "source_length": int(r["source_length"]), "generated_length": int(r["generated_length"])} for r in records],

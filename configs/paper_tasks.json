@@ -15,11 +15,15 @@
   "gripper_weight": 1.2,
   "groups": {
     "real-world": ["picking_cube", "sorting", "pouring", "folding", "stacking_cups", "conveyor_fast"],
-    "aloha": ["transfer_cube", "insertion"]
+    "aloha": ["transfer_cube", "insertion"],
+    "robomimic": ["lift", "can", "square"]
   },
   "bounds": {
     "transfer_cube": [1.85, 3.80],
     "insertion": [1.90, 4.00],
+    "lift": [3.40, 6.50],
+    "can": [3.40, 6.50],
+    "square": [1.60, 2.40],
     "picking_cube": [1.90, 3.80],
     "sorting": [1.80, 4.20],
     "pouring": [1.60, 3.80],

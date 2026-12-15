@@ -11,6 +11,7 @@ axis-angle actions to its 10D rotation-6D training representation.
 from __future__ import annotations
 
 import argparse
+from adatempo.tempo import add_protocol_arg, consensus_for_run, interpolate_profile, plan
 import hashlib
 import json
 import math
@@ -36,6 +37,7 @@ OBS_SHAPES = {
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
+    add_protocol_arg(parser)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--labels-dir", type=Path, required=True)
@@ -96,7 +98,11 @@ def parse_args() -> argparse.Namespace:
             "Panda hand/tool-frame transform for the pinned robosuite stack."
         ),
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.protocol == "paper":
+        args.lookahead, args.slew_up, args.slew_down = 10, 0.06, 0.15
+        args.softmin_temperature = 0.10
+    return args
 
 
 def sha256_file(path: Path, block_size: int = 8 * 1024 * 1024) -> str:
@@ -142,14 +148,16 @@ def resample_by_progress(values: np.ndarray, progress: np.ndarray, grid: np.ndar
 
 
 def dtw_phase_map(features: np.ndarray, progress: np.ndarray,
-                  ref_features: np.ndarray, ref_progress: np.ndarray) -> tuple[np.ndarray, float]:
+                  ref_features: np.ndarray, ref_progress: np.ndarray, *, paper=False) -> tuple[np.ndarray, float]:
     local = cdist(features, ref_features, metric="sqeuclidean")
-    local += 0.08 * (progress[:, None] - ref_progress[None, :]) ** 2
+    local += (0.17 if paper else 0.08) * (progress[:, None] - ref_progress[None, :]) ** 2
     rows, columns = local.shape
     accumulated = np.full((rows + 1, columns + 1), np.inf, dtype=np.float64)
     predecessor = np.zeros((rows, columns), dtype=np.uint8)
     accumulated[0, 0] = 0.0
-    penalty = max(float(np.median(local)) * 0.01, 1e-10)
+    penalty = float(np.median(local)) * 0.01
+    if not paper:
+        penalty = max(penalty, 1e-10)
     for row in range(1, rows + 1):
         for column in range(1, columns + 1):
             candidates = (
@@ -182,7 +190,8 @@ def dtw_phase_map(features: np.ndarray, progress: np.ndarray,
         if ref_indices:
             last = float(np.median(ref_progress[ref_indices]))
         phase[idx] = last
-    phase = gaussian_filter1d(phase, sigma=0.8, mode="nearest")
+    if not paper:
+        phase = gaussian_filter1d(phase, sigma=0.8, mode="nearest")
     phase = np.maximum.accumulate(phase)
     span = float(phase[-1] - phase[0])
     if span <= 1e-9:
@@ -192,11 +201,11 @@ def dtw_phase_map(features: np.ndarray, progress: np.ndarray,
     return phase, float(accumulated[rows, columns] / max(rows + columns, 1))
 
 
-def phase_tempo_profile(phase: np.ndarray, bins: int, smooth_bins: float) -> np.ndarray:
+def phase_tempo_profile(phase: np.ndarray, bins: int, smooth_bins: float, *, paper=False) -> np.ndarray:
     edges = np.linspace(0.0, 1.0, bins + 1)
     occupancy, _ = np.histogram(phase, bins=edges)
     occupancy = gaussian_filter1d(occupancy.astype(np.float64), sigma=smooth_bins, mode="nearest")
-    relative_rate = 1.0 / np.maximum(occupancy, 1e-3)
+    relative_rate = 1.0 / (occupancy + 1e-8 if paper else np.maximum(occupancy, 1e-3))
     return (rankdata(relative_rate, method="average") - 1.0) / max(bins - 1, 1)
 
 
@@ -227,9 +236,9 @@ def build_virtual_phase(c_target: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(phases, dtype=np.float64), np.asarray(next_phases, dtype=np.float64)
 
 
-def action_target_phases(phases: np.ndarray, next_phases: np.ndarray) -> np.ndarray:
+def action_target_phases(phases: np.ndarray, next_phases: np.ndarray, *, paper=False) -> np.ndarray:
     """Map observation boundaries to source absolute-action sample indices."""
-    return np.maximum(phases, next_phases - 1.0)
+    return np.maximum(0.0 if paper else phases, next_phases - 1.0)
 
 
 def interp_rows_linear(values: np.ndarray, phases: np.ndarray) -> np.ndarray:
@@ -358,6 +367,30 @@ def copy_selected_group(source: h5py.Group, target: h5py.Group, indices: np.ndar
                 create_dataset(target, name, values[indices])
 
 
+def copy_interpolated_group(source, target, times, terminal=None):
+    """Paper time convention: obs[t] is state t, next_obs[t] is state t+1."""
+    copy_attrs(source, target)
+    for name, item in source.items():
+        tail = terminal.get(name) if terminal is not None else None
+        if isinstance(item, h5py.Group):
+            copy_interpolated_group(item, target.create_group(name), times, tail)
+            continue
+        values = item[:]
+        if len(values) and tail is not None and times[-1] > len(values) - 1:
+            values = np.concatenate((values, tail[-1:]), axis=0)
+        if not len(values):
+            create_dataset(target, name, values)
+            continue
+        if values.ndim == 2 and name.endswith("_quat") and values.shape[1] == 4 and len(values) >= 2:
+            samples = Slerp(np.arange(len(values)), Rotation.from_quat(values))(
+                np.clip(times, 0, len(values)-1)).as_quat()
+        elif values.ndim == 2 and values.dtype.kind == "f":
+            samples = interp_rows_linear(values, times)
+        else:
+            samples = values[nearest_indices(times, len(values))]
+        create_dataset(target, name, samples.astype(values.dtype))
+
+
 def main() -> None:
     args = parse_args()
     source = args.source.expanduser().resolve()
@@ -437,7 +470,7 @@ def main() -> None:
         item["features"] = np.column_stack([
             motion,
             args.gripper_weight * (item["grip"] - grip_center) / grip_scale,
-            0.30 * item["progress"],
+            *([0.30 * item["progress"]] if args.protocol == "compatible" else []),
         ])
 
     grid = np.linspace(0.0, 1.0, args.reference_points)
@@ -456,8 +489,9 @@ def main() -> None:
     dtw_costs = []
     bin_centers = (np.arange(args.phase_bins, dtype=np.float64) + 0.5) / args.phase_bins
     for idx, item in enumerate(episodes):
-        phase, cost = dtw_phase_map(item["features"], item["progress"], reference["features"], reference["progress"])
-        profile = phase_tempo_profile(phase, args.phase_bins, args.tempo_smooth_bins)
+        phase, cost = dtw_phase_map(item["features"], item["progress"], reference["features"], reference["progress"],
+                                    paper=args.protocol == "paper")
+        profile = phase_tempo_profile(phase, args.phase_bins, args.tempo_smooth_bins, paper=args.protocol == "paper")
         item["phase"] = phase
         item["profile"] = profile
         aligned_profiles.append(profile)
@@ -466,14 +500,7 @@ def main() -> None:
             print(f"aligned={idx + 1}/{len(episodes)} name={item['name']} cost={cost:.6f}", flush=True)
 
     profiles = np.stack(aligned_profiles)
-    consensus = np.median(profiles, axis=0)
-    if args.consensus_mode == "legacy":
-        consensus = gaussian_filter1d(consensus, sigma=args.tempo_smooth_bins, mode="nearest")
-    robust_mad = np.median(np.abs(profiles - consensus[None, :]), axis=0)
-    confidence_bins = 1.0 / (1.0 + (robust_mad / args.confidence_mad_scale) ** 2)
-    boundary = (bin_centers < args.boundary_phase) | (bin_centers > 1.0 - args.boundary_phase)
-    consensus[boundary] = 0.0
-    confidence_bins[boundary] = 0.0
+    consensus, confidence_bins = consensus_for_run(profiles, bin_centers, args)
 
     loo_rhos = []
     for idx in range(len(episodes)):
@@ -487,19 +514,22 @@ def main() -> None:
     all_c = []
     for item in episodes:
         phase = item["phase"]
-        label = np.interp(phase, bin_centers, consensus, left=0.0, right=0.0)
-        confidence = np.interp(phase, bin_centers, confidence_bins, left=0.0, right=0.0)
+        label = interpolate_profile(phase, bin_centers, consensus, args)
+        confidence = interpolate_profile(phase, bin_centers, confidence_bins, args)
         gate = np.clip(label * confidence, 0.0, 1.0) ** args.gamma
-        speed_prior = args.c_base + (args.c_free - args.c_base) * gate
-        speed_lookahead = np.asarray([
-            np.min(speed_prior[idx:min(len(speed_prior), idx + args.lookahead)])
-            for idx in range(len(speed_prior))
-        ])
-        c_target = np.empty_like(speed_lookahead)
-        c_target[0] = args.c_base
-        for idx in range(1, len(c_target)):
-            delta = np.clip(speed_lookahead[idx] - c_target[idx - 1], -args.slew_down, args.slew_up)
-            c_target[idx] = c_target[idx - 1] + delta
+        if args.protocol == "paper":
+            speed_prior, speed_lookahead, c_target = plan(gate, args)
+        else:
+            speed_prior = args.c_base + (args.c_free - args.c_base) * gate
+            speed_lookahead = np.asarray([
+                np.min(speed_prior[idx:min(len(speed_prior), idx + args.lookahead)])
+                for idx in range(len(speed_prior))
+            ])
+            c_target = np.empty_like(speed_lookahead)
+            c_target[0] = args.c_base
+            for idx in range(1, len(c_target)):
+                delta = np.clip(speed_lookahead[idx] - c_target[idx - 1], -args.slew_down, args.slew_up)
+                c_target[idx] = c_target[idx - 1] + delta
         phases, next_phases = build_virtual_phase(c_target)
         label_file = labels_dir / f"{item['name']}.npz"
         np.savez_compressed(
@@ -540,7 +570,7 @@ def main() -> None:
             rec = generated[name]
             phases = rec["phases"]
             next_phases = rec["next_phases"]
-            target_phases = action_target_phases(phases, next_phases)
+            target_phases = action_target_phases(phases, next_phases, paper=args.protocol == "paper")
             obs_indices = nearest_indices(phases, len(src_demo["actions"]))
             next_indices = nearest_indices(target_phases, len(src_demo["actions"]))
             dst_demo = dst_data.create_group(name)
@@ -567,8 +597,14 @@ def main() -> None:
                 dones[-1] = 1
             create_dataset(dst_demo, "rewards", rewards)
             create_dataset(dst_demo, "dones", dones)
-            copy_selected_group(src_demo["obs"], dst_demo.create_group("obs"), obs_indices)
-            copy_selected_group(src_demo["next_obs"], dst_demo.create_group("next_obs"), next_indices)
+            if args.protocol == "paper":
+                copy_interpolated_group(src_demo["obs"], dst_demo.create_group("obs"),
+                                        phases, src_demo["next_obs"])
+                copy_interpolated_group(src_demo["next_obs"], dst_demo.create_group("next_obs"),
+                                        target_phases)
+            else:
+                copy_selected_group(src_demo["obs"], dst_demo.create_group("obs"), obs_indices)
+                copy_selected_group(src_demo["next_obs"], dst_demo.create_group("next_obs"), next_indices)
             meta = dst_demo.create_group("adatempo")
             create_dataset(meta, "source_phase", phases.astype(np.float32))
             create_dataset(meta, "source_next_phase", next_phases.astype(np.float32))
@@ -584,6 +620,7 @@ def main() -> None:
         dst_data.attrs["total"] = total_samples
         dst_data.attrs["adatempo_generated"] = True
         dst_data.attrs["adatempo_consensus_mode"] = args.consensus_mode
+        dst_data.attrs["adatempo_protocol"] = args.protocol
         dst_data.attrs["adatempo_label_schema"] = (
             "phase_aligned_reached_pose_base_toolframe_right_v3"
             if args.reached_pose_labels
@@ -635,7 +672,7 @@ def main() -> None:
         "label_reliability": {
             "leave_one_out_spearman_median": float(np.median(loo_rhos)) if loo_rhos else None,
             "leave_one_out_spearman_p10": float(np.percentile(loo_rhos, 10)) if loo_rhos else None,
-            "stable_phase_fraction": float(np.mean(robust_mad <= args.confidence_mad_scale)),
+            "stable_phase_fraction": float(np.mean(confidence_bins >= 0.5)),
             "confidence_mean": float(np.mean(confidence_bins)),
         },
         "c_stats": {
